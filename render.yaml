@@ -20,7 +20,7 @@ services:
       - key: ALGORITHM
         value: RS256
       - key: MONGODB_CLIENT      # separate test database so testers don't touch real data
-        value: alaaska_test
+        value: alaaska_db
       - key: OPENAI_API_KEY
         sync: false
       - key: SECRET_KEY
