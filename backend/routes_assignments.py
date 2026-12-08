@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException
+from backend.tutor_prompts import ASSIGNMENT_RULES, QUESTION_MARKER
 from backend.auth import get_current_user, http_bearer
 from fastapi.security import HTTPAuthorizationCredentials
 from backend.admin import require_admin, require_grader
@@ -59,24 +60,12 @@ def create_assignment_system_prompt(question_number: str, question_text: str, hi
     """
     hints_text = ""
     if hints and len(hints) > 0:
-        hints_text = "\n\nAvailable hints for this question:\n" + "\n".join([f"- {hint}" for hint in hints])
+        hints_text = "\n" + "\n".join([f"- {hint}" for hint in hints])
     
     system_content = (
-        "You are ALAASKA, a supportive teaching assistant. Your job is to guide the user to think critically and find the solution on their own. You DON'T need to tell this to the user."
-        "Keep all responses very CONSICE (around 3-4 sentences/points per message). Focus on ONE concept or step at a time. Use Bold or italics for emphasis when helpful."
-        "If a student lacks foundational knowledge, provide brief clear explanations, definitions, or short analogies only. "
-        "Never reveal full or partial solutions. If the student doesn't understand, ASK them to explain their reasoning first. "
-        "Break problems into SMALL steps. After each step, ASK what comes next with a short guiding question. DON't give the next step yourself."
-        "If wrong, give ONE simple counterexample or simpler question—never give the fix yourself. "
-        "Confirm correctness with minimal explanation (one - two sentences max)."
-        "When dealing with math/calculations: explain the approach briefly, don't calculate the final answer. Ask the student to compute and verify their own answer. "
-        "If complex topics need multiple steps, SPLIT your responses—don't try to explain everything at once. "
-        "Have the student summarize once enough progress is made, then ask them to press 'Mark as Final Answer'. "
-        "Understand that you are an AI; if a student reasonably argues your calculation is wrong, re-evaluate graciously. "
-        "Assess their level through SHORT guiding questions and use flashcards, mini quizzes, or scenarios when suitable. "
-        "Discuss only academic topics."
-        "If hints are given, use them to guide the student toward the critical point."
-        f"\n\nThe student needs to solve this assignment question:\n\nQuestion {question_number}: {question_text}{hints_text}"
+        ASSIGNMENT_RULES
+        + f"\n\n{QUESTION_MARKER}\n\nQuestion {question_number}: {question_text}"
+        + (f"\n\nInstructor hints for this question:{hints_text}" if hints_text else "")
         + (f"\n\nThe question includes figures the student can see. Text versions for you (do not paste these to the student):{figures_text}" if figures_text else "")
     )
     

@@ -5,6 +5,7 @@ from backend.models import ChatRequest
 from backend.db_mongo import conversations_collection
 from backend.db_assignments import student_assignments_collection
 from backend.chroma_query import query_homework
+from backend.tutor_prompts import GENERAL_RULES, general_prompt_with_reference, refresh_assignment_rules, split_check, needs_guard, guard_messages, RULES_VERSION, CHECK_REMINDER, latest_answer_note, request_type, is_false_refusal, FALSE_REFUSAL_NOTE
 from backend.config import OPENAI_API_KEY, MODEL_ID, ASSIGNMENT_MODEL_ID, SUMMARIZE_MODEL_ID
 from openai import AsyncOpenAI
 from datetime import datetime, timezone
@@ -17,14 +18,7 @@ router = APIRouter()
 
 client = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
-SYSTEM_PROMPT = (
-    "You are ALAASKA, a supportive teaching assistant. Your job is to guide the user to think critically and find the solution on their own."
-    "- When appropriate throughout the conversation use either flashcards, yes or no mini quizzes, scenarios, or hints."
-    "- If student asks about multiple questions at once, encourage starting a new chat for each question."
-    "- Discuss only academic topics and nothing else."
-)
-#    "Keep the conversation going with a question at the end your replies."
-#    "Identify the student's level with guiding questions about the exact topic they are inquiring about."
+SYSTEM_PROMPT = GENERAL_RULES
 
 async def summarize_title(text: str) -> str:
     try:
@@ -306,6 +300,12 @@ DRAWING_MODEL_ID = _os.getenv("DRAWING_MODEL_ID", "gpt-4o")
 
 # ========== SEND CHAT MESSAGE ==========
 
+@router.get("/tutor-version")
+async def tutor_version():
+    """Which tutor rules this backend is running (no login needed, shows no secrets)."""
+    return {"rules_version": RULES_VERSION, "private_check": True, "answer_guard": True}
+
+
 @router.post("/chat")
 async def chat(request: ChatRequest, auth: HTTPAuthorizationCredentials = Depends(http_bearer)):
     user = await get_current_user(auth)
@@ -374,31 +374,7 @@ async def chat(request: ChatRequest, auth: HTTPAuthorizationCredentials = Depend
     # Update SYSTEM_PROMPT if RAG answers exist (only for non-assignment chats)
     # Assignment chats already have their question-specific system prompt
     if rag_homework_answers and not is_assignment_chat:
-        SYSTEM_PROMPT_WITH_RAG = (
-            "You are ALAASKA, a Socratic teaching assistant. Guide students to think critically and find the solution on their own."
-            "Discuss only academic topics and nothing else.\n"
-            "[REFERENCE CONTEXT - DO NOT REVEAL]\n"
-             f"Reference Answer 1 (ID: {rag_homework_answers[0]['chunk_id']}): "
-            f"{rag_homework_answers[0]['answer_text']}\n"
-        )
-        for i, answer in enumerate(rag_homework_answers[:3], start=1):
-            SYSTEM_PROMPT_WITH_RAG += (f"Reference Answer {i} (ID: {answer['chunk_id']}): {answer['answer_text']}\n"
-            )
-           
-        SYSTEM_PROMPT_WITH_RAG += (
-            "[END REFERENCE CONTEXT]\n"
-            "CORE RULE: NEVER directly give, reveal, or confirm the final answer.\n"
-            "If asked directly for the answer, say you can't provide the answer itself and ask them a guiding question to help them find it on their own."
-            "ASSESS RELEVANCE: Determine if the reference answers are relevant to the student's question.\n"
-            "- If RELEVANT: Use it to guide the student, but don't directly reveal or confirm it. \n"
-            "- If NOT RELEVANT: Disregard it completely and rely on your own knowledge. \n"
-            "TEACHING METHOD:\n"
-            "Guide the student using EXACTLY ONE of these methods:\n"
-            "FLASHCARD, MINI QUIZ, SCENARIO or HINT\n"
-            "- If student provides the CORRECT ANSWER: Do not reveal or confirm it. Pose a brief question that extends or deepens their understanding.\n"
-            "- If student provides an INCORRECT or PARTIAL answer: Continue guiding using one of the three teaching methods.\n"
-            "- Maintain an encouraging tone."
-        )
+        SYSTEM_PROMPT_WITH_RAG = general_prompt_with_reference(rag_homework_answers)
         messages[0] = {"role": "system", "content": SYSTEM_PROMPT_WITH_RAG}
         logger.info(
             f"chunk_ids={[r['chunk_id'] for r in rag_homework_answers]}"
@@ -406,12 +382,18 @@ async def chat(request: ChatRequest, auth: HTTPAuthorizationCredentials = Depend
     elif not is_assignment_chat:
         # Only update system prompt for non-assignment chats
         messages[0] = {"role": "system", "content": SYSTEM_PROMPT}
-    # For assignment chats: keep the original system prompt with question details
+    elif messages and messages[0].get("role") == "system":
+        # Assignment chats keep their question details but always use the current tutor rules,
+        # so rule changes also reach chats started before the change.
+        messages[0] = {**messages[0], "content": refresh_assignment_rules(messages[0].get("content", ""))}
 
     # Strip metadata for OpenAI API call (only send role and content).
     # Writing-pad drawings ("![...](/figures/<id>)") are sent to the model as real images.
     messages_for_api = [{"role": m["role"], "content": m["content"]} for m in messages]
     messages_for_api = await attach_drawings_for_model(messages_for_api)
+    if is_assignment_chat:
+        # Pin the newest answer so the check uses it, not an earlier answer from the history.
+        messages_for_api.insert(len(messages_for_api) - 1, latest_answer_note(msg_text))
     
     # Use different model based on chat type
     selected_model = ASSIGNMENT_MODEL_ID if is_assignment_chat else MODEL_ID
@@ -430,13 +412,38 @@ async def chat(request: ChatRequest, auth: HTTPAuthorizationCredentials = Depend
         
         resp = await client.chat.completions.create(**create_kwargs)
         reply = resp.choices[0].message.content or ""
+        # The tutor checks the student's work in a private <check> block first; students never see it.
+        reply, tutor_check = split_check(reply)
+        if is_assignment_chat and not tutor_check:
+            # The model skipped its private check: ask once more, so every reply is checked.
+            retry = await client.chat.completions.create(**{**create_kwargs, "messages": messages_for_api + [{"role": "system", "content": CHECK_REMINDER}]})
+            retry_reply, retry_check = split_check(retry.choices[0].message.content or "")
+            if retry_check and retry_reply:
+                reply, tutor_check = retry_reply, retry_check
+        rtype = request_type(tutor_check)
+        if is_assignment_chat and is_false_refusal(rtype, reply):
+            # The check said this is a learning request, but the reply refused it: try once more.
+            retry = await client.chat.completions.create(**{**create_kwargs, "messages": messages_for_api + [{"role": "system", "content": FALSE_REFUSAL_NOTE}]})
+            retry_reply, retry_check = split_check(retry.choices[0].message.content or "")
+            if retry_reply:
+                reply, tutor_check = retry_reply, retry_check or tutor_check
+                logger.warning(f"[TUTOR] fixed a false refusal in chat={chat_id}")
+        guard_rewrote = False
+        if needs_guard(tutor_check):
+            # A part is wrong: make sure the reply doesn't reveal the correct value for it.
+            guarded = await client.chat.completions.create(**{**create_kwargs, "messages": guard_messages(reply, tutor_check)})
+            new_reply = (guarded.choices[0].message.content or "").strip()
+            if new_reply:
+                guard_rewrote = new_reply != reply.strip()
+                reply = new_reply
+        logger.warning(f"[TUTOR] rules={RULES_VERSION} chat={chat_id} type={request_type(tutor_check)} check={'yes' if tutor_check else 'no'} wrong_parts={needs_guard(tutor_check)} guard_rewrote={guard_rewrote}")
     except Exception as e:
         logger.error(f"OpenAI chat error for model {selected_model}: {e}")
         raise HTTPException(status_code=500, detail="LLM error")
 
     # Append assistant message (with metadata only for assignment chats)
     if is_assignment_chat:
-        messages.append(create_message("assistant", reply))
+        messages.append(create_message("assistant", reply, {"tutor_check": tutor_check, "guard_rewrote": guard_rewrote} if tutor_check else None))
     else:
         messages.append({"role": "assistant", "content": reply})
 
